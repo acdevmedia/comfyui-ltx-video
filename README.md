@@ -1,5 +1,9 @@
 # ACDEV LTX Studio
 
+![ACDEV LTX Studio](docs/banner.png)
+
+**[Deploy on Runpod](https://console.runpod.io/deploy?template=abmsxu1p5j)** · New to Runpod? Start with the [short guide](docs/runpod-readme.md).
+
 [![Runpod](https://api.runpod.io/badge/acdevmedia/comfyui-ltx-video)](https://console.runpod.io/hub/listing/acdevmedia/comfyui-ltx-video)
 
 ACDEV LTX Studio is a versioned ComfyUI filmmaking environment packaged for RunPod and NVIDIA CUDA GPUs. The first supported profile is **LTX-2.5 Distilled**. It adapts the existing ValyrianTech ComfyUI Docker foundation and keeps the existing advanced LTX filmmaker workflow as the Image to Video starting point.

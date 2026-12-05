@@ -1,5 +1,24 @@
 #!/usr/bin/env python3
-"""Create the public RunPod Pod template from config/runpod-template.json."""
+"""Create or update this repo's Runpod Pod template.
+
+    python3 scripts/create-runpod-template.py --dry-run   # print the payload, call nothing
+    python3 scripts/create-runpod-template.py             # create or update the template
+
+Sources: config/runpod-template.json (settings) and docs/runpod-readme.md (the
+short README Runpod shows; keep it under 6,000 characters or the Runpod editor
+refuses to save the template). RUNPOD_API_KEY comes from the environment or the
+ignored .env.
+
+Everything goes through Runpod's GraphQL API: rest.runpod.io no longer resolves,
+and only GraphQL sets the HTTP port labels (ComfyUI, Copyparty) shown on Connect.
+The existing template is found by templateId (config, generation or
+.runpod/template-source.json), then by name, so renaming is safe.
+
+The image must be a model-version tag that is anonymously pullable from GHCR.
+Digests, sha- tags and latest are refused: they would freeze or blur the template.
+
+This file is shared by every *-SETUP repo; edit it in runpod-templates/ and copy it.
+"""
 import argparse
 import json
 import os
@@ -10,169 +29,125 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-API = "https://rest.runpod.io/v1"
-GRAPHQL = "https://api.runpod.io/graphql"
+GRAPHQL = 'https://api.runpod.io/graphql'
+README = ROOT / 'docs/runpod-readme.md'
+README_LIMIT = 6000
+LABELS = {'8188': 'ComfyUI', '3923': 'Copyparty'}
+UA = {'User-Agent': 'Mozilla/5.0'}  # Runpod's Cloudflare front end rejects default Python agents
 
 
-def local_env() -> dict[str, str]:
-    values = {}
-    path = ROOT / ".env"
-    if not path.is_file():
-        return values
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            values[key.strip()] = value.strip().strip("\"'")
-    return values
+def check_image(image):
+    """The template image must be a model tag (no digest, no sha- or latest tag)."""
+    m = re.fullmatch(r'ghcr\.io/([^@:]+):([A-Za-z0-9_.-]+)', image)
+    if not m or m.group(2).startswith('sha-') or '-sha-' in m.group(2) or m.group(2) == 'latest':
+        raise SystemExit(f'Template image must be a model-version tag, not a digest, sha- or latest tag: {image}')
+    return m.group(1), m.group(2)
 
 
-def request(method: str, url: str, key: str, payload=None):
-    data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            # RunPod's Cloudflare front end rejects this API client when the
-            # User-Agent resembles an automated browser signature.
-            "User-Agent": "curl/8.0",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=45) as response:
-        body = response.read()
-        return response.status, (json.loads(body) if body else None)
-
-
-def check_public_image(image: str) -> None:
-    name, tag = image.rsplit(":", 1)
-    repo = name.removeprefix("ghcr.io/")
-    url = f"https://ghcr.io/v2/{repo}/manifests/{tag}"
-    accept = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+def tag_published(repo, tag):
+    token = json.load(urllib.request.urlopen(urllib.request.Request(
+        f'https://ghcr.io/token?scope=repository:{repo}:pull', headers=UA), timeout=30))['token']
+    accept = ('application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, '
+              'application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json')
     try:
-        req = urllib.request.Request(url, method="HEAD", headers={"Accept": accept})
-        try:
-            response = urllib.request.urlopen(req, timeout=30)
-        except urllib.error.HTTPError as exc:
-            challenge = exc.headers.get("WWW-Authenticate", "")
-            match = re.search(r'realm="([^"]+)"', challenge)
-            if exc.code != 401 or not match:
-                raise
-            token_url = f"{match.group(1)}?service=ghcr.io&scope=repository:{repo}:pull"
-            with urllib.request.urlopen(token_url, timeout=30) as token_response:
-                token_data = json.load(token_response)
-                bearer = token_data.get("token") or token_data.get("access_token")
-            authorized = urllib.request.Request(url, method="HEAD", headers={"Accept": accept, "Authorization": f"Bearer {bearer}"})
-            response = urllib.request.urlopen(authorized, timeout=30)
-        with response:
-            if response.status != 200:
-                raise RuntimeError(f"GHCR returned HTTP {response.status} for {image}.")
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            raise RuntimeError(f"{image} is not anonymously pullable yet. Set the GHCR package visibility to Public before creating a public RunPod template.") from None
-        if exc.code == 404:
-            raise RuntimeError(f"Image tag is not published in GHCR: {image}") from None
-        raise RuntimeError(f"Could not verify {image} in GHCR (HTTP {exc.code}).") from None
+        urllib.request.urlopen(urllib.request.Request(f'https://ghcr.io/v2/{repo}/manifests/{tag}', method='HEAD',
+                               headers={**UA, 'Authorization': 'Bearer ' + token, 'Accept': accept}), timeout=30)
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404):
+            return False
+        raise
 
 
-def apply_graphql_template(template_id: str | None, payload: dict, labels: dict, key: str) -> dict:
-    """Apply fields REST v1 omits from the UI, notably named port mappings."""
-    ports = payload.get("ports", [])
-    port_configs = {}
-    for port in ports:
-        number = port.split("/", 1)[0]
-        port_configs.setdefault(number, {"port": number, "name": labels.get(port, number)})
-    gql_input = {
-        "name": payload["name"],
-        "imageName": payload["imageName"],
-        "containerDiskInGb": payload["containerDiskInGb"],
-        "volumeInGb": payload.get("volumeInGb", 0),
-        "volumeMountPath": payload.get("volumeMountPath", ""),
-        "isPublic": payload["isPublic"],
-        "isServerless": payload["isServerless"],
-        "dockerArgs": "",
-        "ports": ",".join(ports),
-        "portsConfig": list(port_configs.values()),
-        "env": [
-            {"key": name, "value": str(value)}
-            for name, value in payload.get("env", {}).items()
-        ],
-        "readme": payload.get("readme", ""),
-        "category": payload.get("category", "NVIDIA"),
-        # RunPod adds Jupyter, SSH and helper ports on top of "ports" unless these are off.
-        "startJupyter": payload.get("startJupyter", False),
-        "startSsh": payload.get("startSsh", False),
-    }
-    if template_id:
-        gql_input["id"] = template_id
-    query = "mutation($input: SaveTemplateInput!) { saveTemplate(input:$input) { id name imageName isPublic portsConfig { port name } } }"
-    req = urllib.request.Request(
-        GRAPHQL,
-        data=json.dumps({"query": query, "variables": {"input": gql_input}}).encode(),
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=45) as response:
-        result = json.load(response)
-    if result.get("errors"):
-        message = result["errors"][0].get("message", "GraphQL template update failed")
-        raise RuntimeError(message)
-    return result["data"]["saveTemplate"]
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", help="Override the immutable image reference in the JSON payload")
-    parser.add_argument("--drop-port", action="append", default=[], help="Remove a port entry (repeatable), for example 8080/http")
-    parser.add_argument("--update-existing", action="store_true", help="PATCH the existing same-name template instead of refusing a duplicate")
-    parser.add_argument("--dry-run", action="store_true", help="Print payload without calling RunPod")
-    args = parser.parse_args()
-
-    payload = json.loads((ROOT / "config/runpod-template.json").read_text(encoding="utf-8"))
-    labels = payload.pop("portLabels", {})
-    if args.image:
-        payload["imageName"] = args.image
-    payload["ports"] = [port for port in payload.get("ports", []) if port not in args.drop_port]
-    labels = {port: label for port, label in labels.items() if port not in args.drop_port}
-    if args.dry_run:
-        print(json.dumps(payload, indent=2))
-        return
-
-    key = os.environ.get("RUNPOD_API_KEY") or local_env().get("RUNPOD_API_KEY")
+def api_key():
+    key = os.environ.get('RUNPOD_API_KEY')
+    env = ROOT / '.env'
+    if not key and env.is_file():
+        for line in env.read_text().splitlines():
+            if line.strip().startswith('RUNPOD_API_KEY='):
+                key = line.split('=', 1)[1].strip().strip('"\'')
     if not key:
-        raise SystemExit("RUNPOD_API_KEY is missing; set it in the shell environment or ignored LTX-SETUP/.env.")
-    check_public_image(payload["imageName"])
-    _, existing = request("GET", f"{API}/templates", key)
-    if not isinstance(existing, list):
-        raise SystemExit("RunPod returned an unexpected template list; refusing to create a duplicate.")
-    matches = [item for item in existing if item.get("name") == payload["name"]]
-    if matches:
-        if not args.update_existing:
-            info = ", ".join(f"id={item.get('id')} image={item.get('imageName')}" for item in matches)
-            raise SystemExit(f"A template named {payload['name']!r} already exists ({info}). No duplicate was created.")
-        result = apply_graphql_template(matches[0]["id"], payload, labels, key)
-        print(f"Updated RunPod template {result.get('name')} (id {result.get('id')}) using {result.get('imageName')}.")
+        raise SystemExit('RUNPOD_API_KEY is required (environment or .env)')
+    return key
+
+
+def graphql(key, query, variables=None):
+    req = urllib.request.Request(GRAPHQL, data=json.dumps({'query': query, 'variables': variables or {}}).encode(),
+                                 headers={**UA, 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        result = json.load(r)
+    if result.get('errors'):
+        raise SystemExit('Runpod: ' + '; '.join(e.get('message', '?')[-300:] for e in result['errors']))
+    return result['data']
+
+
+def load(generation=None):
+    """Return (config, saveTemplate input, known template id)."""
+    config = json.loads((ROOT / 'config/runpod-template.json').read_text())
+    known = config.get('templateId')
+    source = ROOT / '.runpod/template-source.json'
+    if generation:
+        g = json.loads((ROOT / 'config/runpod-generations.json').read_text())[generation]
+        repo = config['imageName'].rsplit(':', 1)[0]
+        config = {**config, 'name': g['name'], 'env': {**config['env'], **g['env']},
+                  'imageName': g.get('imageName', f'{repo}:{generation}')}
+        known = g.get('templateId')
+    elif not known and source.is_file():
+        known = json.loads(source.read_text()).get('templateId')
+    readme = README.read_text()
+    if len(readme) > README_LIMIT:
+        raise SystemExit(f'{README.relative_to(ROOT)} is {len(readme)} characters; keep it under {README_LIMIT}')
+    labels = {p.split('/')[0]: l for p, l in config.get('portLabels', {}).items()}
+    ports = config['ports']
+    value = {
+        'name': config['name'],
+        'imageName': config['imageName'],
+        'containerDiskInGb': config['containerDiskInGb'],
+        'volumeInGb': config.get('volumeInGb') or 0,
+        'volumeMountPath': config.get('volumeMountPath') or '/workspace',
+        'isPublic': config.get('isPublic', True),
+        'isServerless': False,
+        'dockerArgs': '',
+        'ports': ','.join(ports),
+        'portsConfig': [{'port': p.split('/')[0], 'name': labels.get(p.split('/')[0]) or LABELS[p.split('/')[0]]} for p in ports],
+        'env': [{'key': k, 'value': str(v)} for k, v in config['env'].items()],
+        'readme': readme,
+        'category': config.get('category', 'NVIDIA'),
+        'startJupyter': False,
+        'startSsh': False,
+    }
+    return config, value, known
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--dry-run', action='store_true', help='print the payload and call nothing')
+    p.add_argument('--apply', action='store_true', help='accepted for compatibility; applying is the default')
+    p.add_argument('--generation', help='a key of config/runpod-generations.json (FLUX: 1 or 3)')
+    args = p.parse_args()
+    config, value, known = load(args.generation)
+    repo, tag = check_image(value['imageName'])
+    if args.dry_run:
+        print(json.dumps(value, indent=2))
         return
+    if value['isPublic'] and not tag_published(repo, tag):
+        raise SystemExit(f'{value["imageName"]} is not anonymously pullable from GHCR; publish it before a public template')
+    key = api_key()
+    templates = graphql(key, '{ myself { podTemplates { id name } } }')['myself']['podTemplates']
+    matches = [t for t in templates if known and t['id'] == known] or [t for t in templates if t['name'] == value['name']]
+    if len(matches) > 1:
+        raise SystemExit(f'Several templates are named {value["name"]!r}; set templateId in the config')
+    if matches:
+        value['id'] = matches[0]['id']
+    saved = graphql(key, 'mutation($input: SaveTemplateInput!) { saveTemplate(input: $input) '
+                         '{ id name imageName isPublic portsConfig { port name } } }', {'input': value})['saveTemplate']
+    print(('Updated' if matches else 'Created'), json.dumps(saved))
+    if not matches:
+        print('Record this id as "templateId" in config/runpod-template.json.', file=sys.stderr)
 
-    result = apply_graphql_template(None, payload, labels, key)
-    print(f"Created RunPod template {result.get('name')} (id {result.get('id')}) using {result.get('imageName')}.")
-    print("Template is public. Add HF_TOKEN and any S3 credentials through RunPod Secrets before starting a Pod.")
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     try:
         main()
-    except urllib.error.HTTPError as exc:
-        detail = exc.read(1000).decode("utf-8", "replace")
-        print(f"RunPod API returned HTTP {exc.code}: {detail}", file=sys.stderr)
-        raise SystemExit(1)
-    except (urllib.error.URLError, TimeoutError) as exc:
-        print(f"Network request failed: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f'HTTP {e.code}: {e.read(500).decode("utf-8", "replace")}')

@@ -14,7 +14,8 @@ assert template["ports"] == ["8188/http", "3923/http"]
 assert template["portLabels"] == {"8188/http": "ComfyUI", "3923/http": "Copyparty"}
 assert template["startJupyter"] is False and template["startSsh"] is False, "RunPod must not add Jupyter/SSH ports"
 assert not {"AI_TOOLKIT_AUTH", "ENABLE_JUPYTER", "JUPYTER_TOKEN", "PUBLIC_KEY"} & set(template["env"])
-assert "Web terminal" in template["readme"]
+assert "readme" not in template, "The Runpod README lives in docs/runpod-readme.md"
+assert "Web terminal" in (root / "docs/runpod-readme.md").read_text()
 assert template["env"]["HF_TOKEN"] == "{{ RUNPOD_SECRET_HUGGINGFACE_TOKEN }}"
 assert template["env"]["TINI_SUBREAPER"] == "1"
 assert template["env"]["S3_ACCESS_KEY_ID"] == "{{ RUNPOD_SECRET_S3_ACCESS_KEY_ID }}"
